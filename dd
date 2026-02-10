@@ -1,0 +1,149 @@
+import discord
+import asyncio
+import json
+import os # Importer le module os pour les variables d'environnement
+
+# --- CONFIGURATION ---
+# POUR PLUS DE SECURITE, il est fortement recommandé d'utiliser des variables d'environnement
+# au lieu de mettre les identifiants directement dans le code.
+# Exemple dans le terminal (Windows) :
+# setx TOKEN "VOTRE_TOKEN_DISCORD_ICI"
+# setx WEBHOOK_URL "VOTRE_WEBHOOK_URL_ICI"
+# Ensuite, redémarrez votre terminal et le script les lira automatiquement.
+
+# REMPLACE CES VALEURS PAR LES TIENNES OU UTILISE DES VARIABLES D'ENVIRONNEMENT
+TOKEN = os.getenv("DISCORD_TOKEN") or "VOTRE_TOKEN_DISCORD_ICI"
+WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL") or "VOTRE_WEBHOOK_URL_ICI"
+SCAN_INTERVAL_SECONDS = 60  # Intervalle de scan des salons vocaux (en secondes)
+# --- FIN DE LA CONFIGURATION ---
+
+
+# Initialisation du client
+intents = discord.Intents.default()
+intents.guilds = True
+intents.members = True  # Nécessaire pour détecter les ajouts d'amis et les membres
+intents.presences = True # Utile pour savoir qui est en ligne
+
+client = discord.Client(intents=intents)
+
+# Variable pour stocker la dernière session pour éviter les doublons
+last_known_friends = set()
+
+@client.event
+async def on_ready():
+    print(f'Connecté en tant que {client.user.name} ({client.user.id})')
+    print('------')
+    
+    # Charge la liste des amis connus au démarrage
+    global last_known_friends
+    last_known_friends = {friend.id for friend in client.user.friends}
+    
+    # Lance la tâche de scan des salons vocaux en arrière-plan
+    client.loop.create_task(scan_voice_channels())
+
+@client.event
+async def on_relationship_addition(relationship):
+    """Se déclenche lorsqu'une nouvelle relation (ami, demande, etc.) est ajoutée."""
+    # On ne s'intéresse qu'aux amis acceptés
+    if relationship.type == discord.RelationshipType.friend:
+        user = relationship.user
+        print(f"Nouvel ami ajouté : {user.name}#{user.discriminator} ({user.id})")
+        
+        embed = discord.Embed(
+            title="👥 Nouvel Ami Ajouté",
+            color=discord.Color.green()
+        )
+        embed.add_field(name="Nom d'utilisateur", value=f"{user.name}#{user.discriminator}", inline=False)
+        embed.add_field(name="ID Utilisateur", value=f"`{user.id}`", inline=False)
+        embed.set_thumbnail(url=user.display_avatar.url)
+        embed.set_footer(text=f"Heure : {discord.utils.format_dt(discord.utils.utcnow())}")
+        
+        await send_to_webhook(embeds=[embed])
+
+async def scan_voice_channels():
+    """Scanne périodiquement les salons vocaux de tous les serveurs."""
+    await client.wait_until_ready() # Attend que le bot soit fully connecté
+    print("Tâche de scan des salons vocaux démarrée.")
+    
+    while not client.is_closed():
+        try:
+            voice_data = {}
+            
+            # Parcourt tous les serveurs accessibles
+            for guild in client.guilds:
+                guild_voice_info = []
+                
+                # Parcourt tous les salons vocaux du serveur
+                for channel in guild.voice_channels:
+                    if channel.members: # Si le salon n'est pas vide
+                        members_list = [f"{m.name}#{m.discriminator} ({m.id})" for m in channel.members]
+                        guild_voice_info.append({
+                            "channel_name": channel.name,
+                            "channel_id": channel.id,
+                            "members": members_list
+                        })
+                
+                if guild_voice_info:
+                    voice_data[guild.name] = guild_voice_info
+            
+            # Si des données ont été collectées, on les envoie
+            if voice_data:
+                print(f"Scan vocal : {len(voice_data)} serveur(s) avec de l'activité détectée.")
+                
+                embed = discord.Embed(
+                    title="🎤 Rapport d'Activité Vocale",
+                    description=f"Scan effectué sur {len(client.guilds)} serveur(s).",
+                    color=discord.Color.blue()
+                )
+                
+                for guild_name, channels in voice_data.items():
+                    channel_list_str = ""
+                    for ch in channels:
+                        # Limite l'affichage pour ne pas surcharger l'embed
+                        members_display = ", ".join(ch['members'][:3])
+                        if len(ch['members']) > 3:
+                            members_display += f" et {len(ch['members']) - 3} autre(s)..."
+                        channel_list_str += f"**#{ch['channel_name']}** ({len(ch['members'])} membres)\n{members_display}\n\n"
+                    
+                    embed.add_field(name=f"🔊 Serveur : {guild_name}", value=channel_list_str, inline=False)
+                
+                embed.set_footer(text=f"Heure du scan : {discord.utils.format_dt(discord.utils.utcnow())}")
+                await send_to_webhook(embeds=[embed])
+            else:
+                print("Scan vocal : Aucune activité détectée dans les salons vocaux.")
+
+        except Exception as e:
+            print(f"Une erreur est survenue lors du scan vocal : {e}")
+        
+        # Attend le prochain scan
+        await asyncio.sleep(SCAN_INTERVAL_SECONDS)
+
+async def send_to_webhook(content=None, embeds=None, username="Discord Logger", avatar_url=None):
+    """Envoie un message au webhook configuré."""
+    try:
+        # Utilise un webhook synchrone car discord.py v2.x a supprimé l'asynchrone de base
+        webhook = discord.SyncWebhook.from_url(WEBHOOK_URL)
+        
+        # Crée un objet WebhookMessage pour pouvoir le supprimer après envoi si besoin
+        webhook_message = webhook.send(
+            content=content,
+            username=username,
+            avatar_url=avatar_url,
+            embeds=embeds,
+            wait=True # Récupère l'objet message après envoi
+        )
+        print("Message envoyé au webhook avec succès.")
+    except discord.errors.NotFound:
+        print("Erreur : Webhook non trouvé. Vérifie l'URL.")
+    except discord.errors.Forbidden:
+        print("Erreur : Permissions refusées pour le webhook. Vérifie les permissions du salon.")
+    except Exception as e:
+        print(f"Erreur inconnue lors de l'envoi au webhook : {e}")
+
+if __name__ == "__main__":
+    # Vérifie si les identifiants ont été remplacés
+    if TOKEN == "VOTRE_TOKEN_DISCORD_ICI" or WEBHOOK_URL == "VOTRE_WEBHOOK_URL_ICI":
+        print("ERREUR : Veuillez configurer le TOKEN et le WEBHOOK_URL dans le script avant de le lancer.")
+        print("Il est fortement recommandé d'utiliser des variables d'environnement pour plus de sécurité.")
+    else:
+        client.run(TOKEN)
